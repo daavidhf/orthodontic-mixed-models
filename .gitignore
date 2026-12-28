@@ -1,0 +1,16 @@
+# Course data and handout are not redistributed
+data/
+*.csv
+*.rds
+*.RData
+*.pdf
+
+# Rendered reports print rows of the data
+*.html
+*_files/
+*_cache/
+
+# Local files
+.Rhistory
+.Rproj.user/
+.DS_Store

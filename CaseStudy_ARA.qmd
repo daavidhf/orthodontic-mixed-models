@@ -1,0 +1,671 @@
+---
+title: "Changes in an Orthodontic Measurement over time in Young Subjects"
+subtitle: "Advanced Regression Analysis Case Study"
+author: "David Hidalgo Fàbregas"
+format: html
+---
+
+```{r}
+rm(list = ls())
+```
+
+```{r}
+library(tidyverse)
+library(ggplot2)
+library(GGally) # ggplot2 extension
+library(purrr)
+library(rlang)
+library(patchwork) # concatenate graphics
+library(MASS)
+library(car)     # Para los test Likelihood Ratio (Anova)
+library(effects) # Para visualizar los efectos
+library(lme4)
+library(lmerTest)
+
+### Missing Values
+library(VIM)
+library(naniar)
+library(mice)
+library(missForest)
+```
+
+## 1. Data reading
+
+Load the dataset **orthchildren.csv** and transform the variables *Subject*, *Sex*, *Center*, *Hygiene*, *Cavity*, and *Cavitypast* into factors.
+
+```{r}
+df <- read.csv("data/orthchildren.csv")
+
+df$Sex <- factor(df$Sex)
+df$Center <- factor(df$Center)
+df$Cavitypast <- factor(df$Cavitypast)
+df$Cavity <- factor(df$Cavity)
+df$Hygiene <- factor(df$Hygiene, levels = c("low", "middlehigh", "veryhigh"), ordered = TRUE)
+df$Subject <- factor(df$Subject, ordered = TRUE)
+df$age <- as.numeric(df$age)
+         
+str(df)
+```
+**Numeric features:**
+
+- age
+- distance
+- Pronasale
+- Columella
+- Sulcus
+- Labrale
+- Subnasale
+- Dentistvisits
+
+**Factor features:**
+
+- Subject
+- Sex
+- Center
+- Hygiene
+- Cavitypast
+- Cavity
+
+## 2. Data Exploring
+
+Perform a preliminary summary of the dataset, conducting a standard EDA and commenting on the results. This step is crucial to assess the quality and its potential impact on the final models.
+```{r}
+head(df)
+```
+
+
+### 2.1. Mean, median, quantiles and factor counting
+
+```{r}
+summary(df)
+```
+
+### 2.2. Missing Values
+
+```{r}
+colSums(is.na(df))
+```
+There are no missing values.
+
+### 2.3. Visual exploration
+
+#### Distribution of a continuous variable (*distance*)
+
+```{r}
+density_matrix <- function(data, num_bins = 30) {
+  
+  data %>%
+    # 1. Nos quedamos solo con las variables numéricas
+    dplyr::select(where(is.double)) %>%
+    
+    # 2. Pivotamos TODAS las columnas a formato largo
+    pivot_longer(cols = everything(), 
+                 names_to = "Feature", 
+                 values_to = "Value") %>%
+    
+    # 3. Mapeamos el 'Value' al eje X
+    ggplot(aes(x = Value)) +
+    
+    # 4. Capa de histograma (escala de densidad)
+    geom_histogram(aes(y = after_stat(density)), 
+                   bins = num_bins, 
+                   fill = "steelblue", 
+                   color = "white", 
+                   alpha = 0.6) +
+    
+    # 5. Capa de curva de densidad
+    geom_density(color = "indianred", 
+                 linewidth = 1.2) +
+    
+    # 6. Magia: Creamos un recuadro por cada variable
+    # Usamos scales = "free" para que cada gráfica tenga su propio eje X e Y adaptado
+    facet_wrap(~ Feature, scales = "free") +
+    
+    theme_minimal() +
+    
+    labs(
+      title = "Distribution and Density of continuous features",
+      x = "Value",
+      y = "Density"
+    ) +
+    
+    theme(
+      plot.title = element_text(face = "bold", size = 12),
+      strip.text = element_text(face = "bold") # Nombres de las facetas en negrita
+    )
+}
+density_matrix(df)
+```
+
+**Interpretation:**
+The faceted histogram and density plot matrix provides a comprehensive overview of the continuous variables in the dataset. The primary takeaway is that **all six anatomical measurements exhibit an approximately normal (Gaussian) distribution.**
+
+- **Symmetry and Central Tendency:** Variables such as Labrale, Pronasale, and Subnasale display highly symmetrical, classic bell-shaped curves with clear central peaks. Columella and distance also follow this normal pattern, showing only negligible skewness.
+
+- **Mild Variations:** The Sulcus variable is the only feature presenting a slightly wider and more irregular density curve, with a minor "shoulder" (a potential secondary peak) toward the higher values (around 28-30 mm). However, this deviation is mild and does not disrupt the overall central tendency.
+
+#### Boxplot by Age and factor variable (*Sex*)
+
+```{r}
+library(tidyverse)
+library(rlang)
+
+temporal_boxplot <- function(data, y_var, strat_var, log_scale = FALSE) {
+  
+  # 1. Capturamos el nombre de la variable Y
+  y_name <- as_label(enquo(y_var))
+  
+  # 2. Creamos SIEMPRE el gráfico base (General / Sin estratificar)
+  p_general <- data %>%
+    ggplot(aes(x = factor(age), y = {{ y_var }})) +
+    geom_boxplot(alpha = 0.7, fill = "steelblue", 
+                 outlier.color = "indianred", outlier.size = 1.5) +
+    theme_minimal() +
+    labs(
+      title = paste("General tendency:", y_name),
+      x = "Age (years)",
+      y = y_name
+    ) +
+    theme(
+      plot.title = element_text(face = "bold", size = 11),
+      axis.title = element_text(face = "bold")
+    )
+  
+  if (log_scale == TRUE) p_general <- p_general + scale_y_log10()
+  
+  # 3. Comprobamos si hay variable de estratificación
+  if (missing(strat_var)) {
+    
+    # Si NO hay estratificación, devolvemos solo el general
+    return(p_general)
+    
+  } else {
+    
+    # Si SÍ hay estratificación, creamos el segundo gráfico
+    strat_name <- as_label(enquo(strat_var))
+    
+    p_strat <- data %>%
+      ggplot(aes(x = factor(age), 
+                 y = {{ y_var }}, 
+                 fill = factor({{ strat_var }}))) +
+      geom_boxplot(alpha = 0.7, 
+                   outlier.color = "indianred", outlier.size = 1.5) +
+      theme_minimal() +
+      labs(
+        title = paste("Stratified by", strat_name),
+        x = "Age (years)",
+        y = "", # Quitamos el título del eje Y para no repetirlo
+        fill = strat_name
+      ) +
+      theme(
+        plot.title = element_text(face = "bold", size = 11),
+        axis.title = element_text(face = "bold"),
+        legend.title = element_text(face = "bold")
+      )
+    
+    if (log_scale == TRUE) p_strat <- p_strat + scale_y_log10()
+    
+    # 4. LA MAGIA DE PATCHWORK: Unimos los dos gráficos lado a lado
+    final <- p_general + p_strat
+    
+    return(final)
+  }
+}
+temporal_boxplot(df, distance, Sex)
+```
+
+#### Distribution of a factor variables (*Cavity*)
+
+Indicates whether they currently have cavities.
+
+```{r}
+
+barplot <- function(data, strat_var){
+  strat_name <- as_label(enquo(strat_var))
+  
+  data %>%
+    ggplot(aes(x = factor({{strat_var}}), fill = factor({{strat_var}}))) +
+    geom_bar(show.legend = FALSE) +
+    theme_minimal() +
+    labs(title = paste("Current Prevalence of", strat_name),
+         x = strat_name,
+         y = "Number of Subjects")
+}
+
+barplot(df, Cavity)
+```
+
+#### Boxplot Matrix of numerical variables stratified by Factor Variable (*Sex*)
+
+```{r}
+boxplot_matrix <- function(data, strat_var) {
+  
+  var_name <- as_label(enquo(strat_var))
+  
+  data %>%
+    # Seleccionamos las numéricas y la variable que le pases a la función
+    dplyr::select(where(is.numeric), {{ strat_var }}) %>% 
+    
+    # Pivotamos todo excepto la variable de estratificación
+    pivot_longer(cols = -{{ strat_var }}, 
+                 names_to = "Feature", 
+                 values_to = "Value") %>% 
+    
+    # Dibujamos el boxplot usando la variable dinámica
+    ggplot(aes(x = factor({{ strat_var }}), 
+               y = Value, 
+               fill = factor({{ strat_var }}))) +
+    
+    geom_boxplot(alpha = 0.7, 
+                 outlier.color = "indianred", 
+                 outlier.size = 1.5) +
+    
+    facet_wrap(~ Feature, scales = "free_y") + 
+    
+    theme_minimal() +
+    
+    theme(legend.position = "none",
+          strip.text = element_text(face = "bold"),
+          axis.text.x = element_text(size = 8)) +
+    
+    labs(
+      title = paste("Boxplot Matrix by", var_name),
+      x = var_name,
+      y = "Value")
+}
+
+
+
+# 1. Extraemos los nombres de todas las variables que son factores.
+# OJO: Excluimos 'Subject' porque es el ID del paciente (si hiciéramos 
+# un boxplot por cada paciente, el ordenador se bloquearía intentando dibujar cientos de facetas).
+factor_var <- df %>%
+  dplyr::select(where(is.factor), -Subject) %>%
+  names()
+
+# 2. Generamos una lista con todos los gráficos automáticamente
+boxplots_list <- map(factor_var, function(current_var) {
+  
+  # sym() convierte el texto "Sex" en código Sex.
+  # inject(!!...) fuerza a R a inyectar ese código directamente en tu función.
+  inject(boxplot_matrix(df, !!sym(current_var)))
+  
+})
+
+# 3. Imprimimos todos los gráficos de la lista en el reporte Quarto
+boxplots_list
+```
+
+1. **By Sex:** Anatomical facial measurements (such as distance and Subnasale) tend to be slightly larger in males compared to females, whereas age and the number of dentist visits are similarly distributed across both groups.
+
+2. **By Center:** There is a stark, progressive increase in both age and all anatomical measurements from Center 1 to Center 6, revealing that different centers are heavily stratified by the age and physical development of the cohorts they treat.
+
+3. **By Hygiene:** Higher levels of dental hygiene ("veryhigh") are strictly associated with older age groups and correspondingly larger anatomical features, suggesting that hygiene habits significantly improve as children grow older.
+
+4. **By Cavity:** Current cavities (Cavity = 1) are predominantly observed in younger, less physically developed subjects, indicating a clear negative association between age/growth metrics and the current presence of cavities.
+
+5. **By Cavitypast:** Subjects with a history of dental cavities (Cavitypast = 1) generally present lower median ages and smaller facial measurements compared to those without past cavities.
+
+
+### Scatter Matrix of continuous variables stratified by factor variable (*Center*)
+
+```{r}
+
+scatter_matrix <- function(data, strat_var){
+  
+  var_name <- as_label(enquo(strat_var))
+  
+  num_col <- data %>% 
+    dplyr::select(where(is.double)) %>% 
+    dplyr::select(-any_of(var_name)) %>% 
+    names()
+  
+  data %>%
+    mutate({{strat_var}} := factor({{strat_var}})) %>% 
+    
+    ggpairs(
+      columns = num_col, 
+      title = paste("Scatter Matrix and Correlation stratified by", var_name),
+      mapping = aes(color = .data[[var_name]], alpha = 0.6),
+      lower = list(continuous = wrap("points", alpha = 0.5, size = 0.8)),
+      upper = list(continuous = wrap("cor", size = 3)), 
+      switch = "y",
+      progress = FALSE
+    ) +
+    theme_minimal() +
+    theme(
+      axis.text = element_text(size = 6),
+      strip.placement = "outside",
+      strip.text.y.left = element_text(angle = 0)
+    )
+    
+}
+
+# 1. Extraemos los nombres de todas las variables que son factores.
+# OJO: Excluimos 'Subject' porque es el ID del paciente (si hiciéramos 
+# un boxplot por cada paciente, el ordenador se bloquearía intentando dibujar cientos de facetas).
+factor_var <- df %>%
+  dplyr::select(where(is.factor), -Subject) %>%
+  names()
+
+# 2. Generamos una lista con todos los gráficos automáticamente
+scatter_list <- map(factor_var, function(current_var) {
+  
+  # sym() convierte el texto "Sex" en código Sex.
+  # inject(!!...) fuerza a R a inyectar ese código directamente en tu función.
+  inject(scatter_matrix(df, !!sym(current_var)))
+  
+})
+
+# 3. Imprimimos todos los gráficos de la lista en el reporte Quarto
+scatter_list
+```
+
+- **Strong Multicollinearity:** Across all stratifications, the continuous anatomical variables (distance, Pronasale, Columella, Sulcus, Labrale, Subnasale) maintain strong, positive, and statistically significant correlations with one another. This high collinearity indicates that these variables carry overlapping information about the subject's overall facial growth.
+
+- **The Developmental Confounder (Hygiene & Cavities):** The density plots on the diagonals for Hygiene, Cavity, and Cavitypast show distinct distributional shifts. Subjects with "veryhigh" hygiene and those without cavities (0) systematically exhibit larger anatomical measurements (**their density curves shift to the right**). Since larger facial features correlate tightly with older age, this confirms a strong confounding effect: older subjects tend to have better hygiene and fewer cavities, making the anatomical size a proxy for age.
+
+- **Independence of Sex:** In stark contrast to the other categorical variables, the matrix stratified by Sex displays **almost perfectly overlapping distributions** and very similar correlation coefficients between males and females. This suggests that while males might be slightly larger on average (as seen in the boxplots), the fundamental mathematical relationship between the facial features remains the same regardless of gender.
+
+**Modeling Implications:** Because our continuous predictors are highly correlated (multicollinearity), including all of them simultaneously in a standard logistic regression could inflate the standard errors and make the model unstable. This strongly justifies the use of a stepwise feature selection method to identify only the most relevant non-redundant predictors.
+
+#### Feature correlation Heatmap
+```{r}
+corr_matrix <- df %>%
+  dplyr::select(where(is.numeric)) %>%
+  cor(use = "complete.obs")
+
+corr_df <- as.data.frame(as.table(corr_matrix))
+
+# 3. Dibujar el mapa de calor (heatmap)
+ggplot(corr_df, aes(x = Var1, y = Var2, fill = Freq)) +
+  geom_tile(color = "white") + # Create squares
+  scale_y_discrete(limits = rev) +
+  scale_fill_gradient2(low = "indianred", high = "steelblue", mid = "white", 
+                       midpoint = 0, limit = c(-1, 1), 
+                       name = "Correlation") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust = 1),
+        panel.grid.major = element_blank()) + # Limpia el fondo
+  coord_fixed() + # Make sure squares are perfect squares
+  geom_text(aes(label = round(Freq, 2)), color = "black", size = 3) +
+  labs(title = "Correlation Matrix for Numerical Features",
+       x = NULL, y = NULL)
+```
+- **High Multicollinearity Among Anatomical Features:** There are strong positive correlations between the facial measurements. The most notable relationships are between distance and both Pronasale (0.84) and Subnasale (0.84), as well as between Columella and Labrale (0.72). This confirms significant multicollinearity, meaning these variables capture highly overlapping biological information regarding facial size.
+
+- **Age as a Moderate Growth Driver:** age displays a moderate positive correlation with the anatomical features (ranging from 0.25 to 0.51). This biologically aligns with the expectation that facial dimensions naturally increase as children grow older.
+
+- **Independence of Dental Visits:** The Dentistvisits variable exhibits the weakest correlations across the entire matrix (ranging from 0.15 to 0.31). This indicates that the frequency of visits to the dentist is largely independent of a subject's age or facial anatomy, suggesting it is primarily driven by behavioral or external factors rather than physical development.
+
+**Modeling Implication:** The strong correlations among the facial measurements (values > 0.70) reiterate the risk of multicollinearity if all these predictors are included in a standard regression model. Employing a stepwise selection algorithm will be crucial to filter out redundant features and keep only the most informative ones.
+
+## 3. Statistical Analysis
+
+### 3.1. Regression models to explain the binary outcome variable *Cavity*.
+
+Fit a set of regression models to explain the binary outcome variable *Cavity*, using all predictors except *Subject*. Interpret the final model.
+
+```{r}
+df_model <- df %>%
+  dplyr::select(-Subject)
+
+cavity_complete <- glm(Cavity ~ ., # (.) adds all remaining columns
+                       data = df_model,
+                       family = "binomial" # logistic regression (0 or 1)
+                       ) 
+
+cavity_final <- stepAIC(cavity_complete,
+                        direction = "both", # allows algorithm to add or delete features at each step
+                        trace = FALSE) # print step-by-step if trace=TRUE
+summary(cavity_final)
+```
+
+To address the multicollinearity identified during the exploratory data analysis, a bidirectional stepwise logistic regression (using the **Akaike Information Criterion**, AIC) was performed to predict the presence of current dental cavities (Cavity). The algorithm successfully **reduced the model complexity**, identifying a subset of **six optimal predictors**: age, Pronasale, Sulcus, Subnasale, Hygiene, and Dentistvisits.
+
+The final model reveals several significant associations:
+
+- **age is a strong protective factor against cavities (p = 0.0232)**, indicating that older children in this cohort are significantly less likely to present current cavities.
+
+- Negative coefficients for the anatomical measurements **Sulcus (p = 0.0437)** and **Subnasale (p = 0.0226)**, which are known to **increase proportionally with age**.
+
+- Subjects maintaining a **"middlehigh" hygiene level exhibit a significantly lower probability of having cavities compared to those with "low" hygiene (p = 0.0140)**.
+
+- The variable Dentistvisits was retained by the model with a positive trend (p = 0.0840), likely reflecting a clinical reality where subjects with ongoing dental issues require more frequent visits, though this effect remains marginally significant. 
+
+Overall, the final model effectively isolates the protective impacts of age-related development and proper hygiene while filtering out the redundant anatomical measurements.
+
+### 3.2. Poisson regression models to explain count response variable *Dentistvisits*.
+
+Fit a set of Poisson regression models to explain the count response variable *Dentistvisits*, using all predictors except *Subject*. Interpret the final model.
+
+```{r}
+dentistvisits_complete <- glm(Dentistvisits ~ .,
+                                   data = df_model,
+                                   family = "poisson")
+
+dentistvisits_final <- stepAIC(dentistvisits_complete,
+                               direction = "both",
+                               trace = FALSE)
+
+summary(dentistvisits_final)
+exp(coef(dentistvisits_final))
+```
+
+**Interpretation of Incidence Rate Ratios (IRR):**
+By exponentiating the coefficients, we obtain the Incidence Rate Ratios, which provide a highly intuitive understanding of the effects:
+
+- **Past Cavities (Cavitypast1):** This is the strongest predictor. A child with a history of cavities has an expected rate of dentist visits that is **1.52** times higher (or a 52.8% increase) than a child with no past cavities, holding all else constant **(p = 0.0058)**.
+
+- **Current Cavities (Cavity1):** Similarly, having a current cavity increases the expected rate of dentist visits by a factor of **1.42** (a 42.3% increase) compared to a child without current cavities **(p = 0.0255)**.
+
+- **Anatomical Features - distance:** For every 1 mm increase in the pituitary-maxillary distance, the expected number of visits increases by approximately **9.1% (IRR = 1.091, p = 0.0012)**.
+
+- **Sulcus:** Shows a marginal positive trend **(IRR = 1.023, p = 0.099)**, suggesting a slight 2.3% increase in visits per mm, though it is **not strictly significant** at the 5% level.
+
+**Conclusion:** The frequency of dental visits in this cohort is predominantly driven by clinical dental needs (past and present cavities) and, to a lesser extent, by specific aspects of facial growth (distance), rather than general demographics or reported hygiene habits.
+
+### 3.3. Regression models to explain the ordinal response variable.
+
+Fit a set of regression models to explain the ordinal response variable (first, transform it into an ordinal factor using the  factor function in R), using all precitors except *Subject*. Interpret the model. Interpret the final model.
+
+```{r}
+df_model_ordinal <- df %>%
+  dplyr::select(-Subject) %>% 
+  mutate(Hygiene = factor(Hygiene, 
+                          levels = c("low", "middlehigh", "veryhigh"), 
+                          ordered = TRUE))
+
+hygiene_complete <- polr( # polr: proportional odds model
+  Hygiene ~ . -Columella, # columella divide perfectamente higiene (boxplots separados completamente)
+  data = df_model_ordinal,
+  Hess = TRUE # Hessian matrix (std errors)
+  )
+
+hygiene_final <- stepAIC(hygiene_complete, direction = "both", trace = FALSE)
+summary(hygiene_final)
+
+Anova(hygiene_final, type = 3) # Likelihood Ratio Test
+
+cbind(OR = exp(coef(hygiene_final)), exp(confint(hygiene_final))) # Odds Ratios and CI
+
+# (Sustituye "age" por la variable más significativa que te salga en el Anova)
+plot(effect("Labrale",hygiene_final), style = "stacked")
+```
+
+To avoid issues of quasi-complete separation and severe multicollinearity, the initial proportional odds model (POM) was adjusted by excluding highly redundant variables like **Columella**.
+The stepwise selection algorithm (stepAIC) then optimized the model, retaining four key predictors for oral hygiene levels: **Pronasale, Sulcus, Labrale, and Cavity**.
+
+The final ordinal model reveals highly significant associations:
+
+- **Anatomical/Developmental Factors:**
+  - **Both Pronasale** ($p < 0.001$, $OR = 1.407$) and **Labrale** ($p < 0.001$, $OR = 1.383$) are strong positive predictors. For every 1 mm increase in the Pronasale or Labrale measurements, the odds of being in a higher hygiene category increase by approximately **40.7%** and **38.3%**, respectively. This confirms that **physical growth** (which acts as a proxy for **advancing age**) is heavily **associated with better hygiene habits**.
+  - The variable **Sulcus** showed a similar positive trend **($OR = 1.097$)** but was only marginally significant **($p = 0.0588$)**.
+
+- **Clinical Factors:** The presence of a current **Cavity ($p = 0.0035$)** is a strong **negative predictor** of oral hygiene. Subjects with a current cavity have heavily reduced odds of presenting higher hygiene levels **($OR = 0.203$)**. In other words, having a cavity reduces the odds of moving to a better hygiene category by almost 80% compared to subjects without cavities.
+
+**Conclusion:** The ordinal regression successfully models oral hygiene as a function of both the child's developmental stage (represented by facial dimensions like Pronasale and Labrale) and their current dental health status (Cavity), demonstrating that older, cavity-free children consistently exhibit superior hygiene levels.
+
+### 3.4. Mixed-effect models to explain the response variable *distance*.
+
+Fit a set of series of mixed-effect models incorporating both fixed and random effects to determine the most suitable model for explaining the response variable *distance*. Interpret the final model.
+
+#### MODEL 1: Random intercept
+```{r}
+library(lme4)
+library(lmerTest) # Vital para obtener p-valores y usar step() en modelos mixtos
+
+# (1 | Subject) -> Cada niño tiene un tamaño base de 'distance' distinto
+distance_intercept_complete <- lmer(distance ~ age + Sex + Hygiene + Cavity + Cavitypast + Dentistvisits + 
+                               Pronasale + Columella + Sulcus + Labrale + Subnasale +
+                               (1 | Center),
+                          data = df)
+summary(distance_intercept_complete)
+
+mixture_select <- step(distance_intercept_complete)
+print(mixture_select)
+distance_intercept_final <- get_model(mixture_select)
+summary(distance_intercept_final)
+```
+
+#### MODEL 2: Random slope and intercept
+```{r}
+
+# (1 + age | Subject) -> Cada niño empieza distinto Y crece a ritmo distinto con la edad
+distance_slope_complete <- lmer(distance ~ age + Sex + Hygiene + Cavity + Cavitypast + Dentistvisits + 
+                                  Pronasale + Columella + Sulcus + Labrale + Subnasale + 
+                                  (1 + Sulcus + Subnasale | Center),
+                                data = df)
+summary(distance_slope_complete)
+
+mixture_select <- step(distance_slope_complete)
+print(mixture_select)
+distance_slope_final <- get_model(mixture_select)
+summary(distance_slope_final)
+```
+
+#### Compare Models
+```{r}
+# Comparamos qué estructura aleatoria es mejor (Likelihood Ratio Test)
+anova(distance_intercept_final, distance_slope_final)
+```
+
+**Interpretation:**
+To model the pituitary-pterygomaxillary distance, we employed a multilevel mixed-effects approach to account for the hierarchical structure of the data, where observations were nested within subjects and dental centers. The analysis revealed that chronological age and clinical variables (such as cavity history or hygiene) were not significant predictors when detailed facial dimensions were included. Instead, **Pronasale** and **Labrale** were identified as the most robust **global predictors** of orthodontic growth, while the relationships between the distance and other anatomical features (like **Sulcus** and **Subnasale**) were found to be **center-dependent**, demonstrating that the biological expression of facial growth is partially moderated by clinic-specific factors.
+```{r}
+summary(distance_slope_final)
+centers_effect <- ranef(distance_slope_final)$Center
+print(centers_effect)
+```
+**Fixed Effects**
+Intercept (19.00203): This is the theoretical “starting point.” If you could find a subject with facial measurements of 0, their maxillary distance would be approximately 18.91 mm.
+
+* **Pronasale** (Estimate 0.15423, p < 0.001): This is your most powerful predictor. For every 1 mm increase in nasal prominence, the maxillary distance increases by 0.154 mm. The extremely low p-value confirms that this relationship is very robust.
+
+* **Labrale** (Estimate 0.03656, p = 0.00394): This is also significant. For every 1 mm increase in lip size, the distance increases by 0.0366 mm. This effect is smaller than that of the nose, but statistically very reliable.
+
+**Random Effects**
+Your model acknowledges that growth is not measured the same way in all centers.
+
+* **Center (Intercept)**:  The variance (25.57) is high relative to the residual.
+
+This indicates that the clinic where the patient is treated is a determining factor in the absolute value of the distance. There is significant variability among centers that the model is capturing, possibly due to differences in measurement protocols or local patient characteristics at each center. Center effect in `centers_effect`.
+
+**Residual (0.308761)**
+It is the “unexplained variance.”It is very small compared to the variance among centers, which is excellent. This means your model is very accurate: once you know the patient’s clinic, their Pronasale, and their Labrale, the remaining margin of error (Residual) is minimal.
+
+### 3.5. Summarize the key findings from the statistical analysis. Contextualize your conclusions in terms of the data set and its variables.
+
+```{r}
+# 1. Gráfico de residuos vs. valores ajustados (para ver homocedasticidad)
+# Si los puntos están dispersos aleatoriamente alrededor de la línea 0, el modelo es bueno.
+plot(distance_slope_final, main = "Residuals vs Fitted")
+
+# 2. QQ-Plot de los residuos (para ver normalidad)
+# Si los puntos siguen la línea diagonal, los residuos son normales.
+qqnorm(residuals(distance_slope_final))
+qqline(residuals(distance_slope_final), col = "red")
+
+# 3. Normalidad de los efectos aleatorios (BLUPs)
+# Comprobamos si las desviaciones por centro siguen una distribución normal.
+qqnorm(ranef(distance_slope_final)$Center$`(Intercept)`)
+qqline(ranef(distance_slope_final)$Center$`(Intercept)`, col = "blue")
+```
+
+
+## 4. Missing Data Analysis
+
+
+```{r}
+ncases <- cbind(
+  "#" = table(complete.cases(df)),
+  "%" = round(100 * table(complete.cases(df)) / nrow(df), 2)
+)
+ncases
+```
+
+### 4.1. Introduce 10% of MCAR (Missing Completely at Random) values into the data set.
+
+```{r}
+set.seed(1234)
+df_mis <- prodNA(df, noNA = 0.1)
+summary(df_mis)
+```
+```{r}
+nas_report <- cbind(
+  "# NA" = sort(colSums(is.na(df_mis))),
+  "% NA"= round(sort(colMeans(is.na(df_mis)))*100, 2)
+)
+nas_report
+```
+
+```{r}
+ncases <- cbind(
+  "#" = table(complete.cases(df_mis)),
+  "%" = round(100 * table(complete.cases(df_mis)) / nrow(df_mis), 2)
+)
+rownames(ncases) <- c("incompl.", "complete")
+print(ncases)
+```
+
+### 4.2. Test whether the missing data mechanism follows an MCAR pattern.
+
+Test whether the missing data mechanism follows an MCAR pattern and visualize the missing patterns.
+
+```{r}
+little_test <- mcar_test(df_mis)
+print(little_test)
+```
+**Interpretation:**
+To verify the mechanism of the missing values introduced in the dataset, we performed Little’s MCAR test. This statistical approach assesses whether the missingness pattern is related to the observed data, with the **null hypothesis stating that the data is Missing Completely at Random (MCAR)**. The test yielded a **p-value of 0.354**, which is greater than the significance level of 0.05. Therefore, we **fail to reject the null hypothesis**, confirming that the missing patterns in our simulated data set are indeed consistent with an MCAR mechanism.
+
+```{r}
+md.pattern(df_mis, plot = TRUE, rotate.names = TRUE)
+sapply(df_mis, function(x) sum(is.na(x)))
+aggr(df_mis, col=c('navyblue', 'yellow'), numbers=TRUE, sortVars=TRUE, 
+     labels=names(df_mis), cex.axis=.7, gap=3, ylab=c("Missing data", "Pattern"))
+```
+```{r}
+marginplot(df_mis[c(1,3)])
+```
+
+### 4.3. Perform multiple imputation with $m=5$ imputed data sets.
+
+Perform multiple imputation with $m=5$ imputed data sets and generate density plots of the imputed values for each variable.
+
+```{r}
+df_imputed <- mice(df_mis, m=5, maxit=50, method='pmm', seed=500, printFlag = FALSE)
+densityplot(df_imputed)
+```
+
+### 4.4. Pool the results from a logistic regression model for the variable *Cavity*.
+
+Pool the results from a logistic regression model for the variable *Cavity* and compare them with those obtained in exercise 3a.
+
+```{r}
+cavity_imputed <- with(df_imputed, glm(Cavity ~ age + Pronasale + Sulcus + Subnasale + Hygiene + Dentistvisits, family = "binomial"))
+cavity_pooled <- pool(cavity_imputed)
+summary(cavity_pooled, conf.int=TRUE)
+summary(cavity_final)
+```
+Although all the protective and risk factors remain the same, the unique feature that remains significantly determinant is `age`, which is a protective factor.
